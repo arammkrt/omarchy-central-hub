@@ -15,7 +15,38 @@ Item {
     property var shell: null
     property bool opened: false
     // Release focus immediately but retain the last frame until the exit finishes.
-    readonly property bool mounted: opened || reveal > 0
+    readonly property bool mounted: opened || reveal > 0 || covering
+    // The zoom into another workspace, or without animations the hub itself,
+    // stays on screen until Hyprland has switched. Otherwise the previous
+    // workspace would show for a moment.
+    property bool covering: false
+    function switchCovered() {
+        if (!covering || opened) return
+        if (activeId === zoomId) {
+            uncover()
+            return
+        }
+        if (!coverLimit.running) coverLimit.start()
+        Hyprland.dispatch(workspaceFocus(zoomId))
+    }
+    // Giving up the keyboard makes Hyprland focus the previous window again,
+    // which would undo the switch. The zoom leaves time for that. Without it,
+    // wait for the release to get there first.
+    Timer {
+        id: focusRelease
+        interval: 40
+        onTriggered: root.switchCovered()
+    }
+    function uncover() {
+        if (!covering || opened) return
+        reveal = 0
+        covering = false
+    }
+    Timer {
+        id: coverLimit
+        interval: 250
+        onTriggered: root.uncover()
+    }
     property real reveal: 0
     property int zoomId: -1
     property int capturedId: -1
@@ -66,13 +97,23 @@ Item {
     }
     function animateOverview() {
         motion.stop()
+        coverLimit.stop()
+        focusRelease.stop()
+        covering = false
         const end = opened ? 1 : 0
         const ms = root.duration(opened ? 285 : 240)
+        const leaving = !opened && zoomId > 0 && zoomId !== activeId
+        if (!ms && leaving && reveal > 0) {
+            covering = true
+            focusRelease.start()
+            return
+        }
         if (!ms || reveal === end) {
             reveal = end
             return
         }
         locatePreview()
+        covering = leaving && !!zoomPreview
         motion.to = end
         motion.duration = Math.round(ms * Math.sqrt(Math.abs(end - reveal)))
         motion.start()
@@ -83,6 +124,7 @@ Item {
         property: "reveal"
         easing.type: Easing.Bezier
         easing.bezierCurve: [0.28, 0.46, 0.30, 1, 1, 1]
+        onFinished: if (root.covering && !root.opened) root.switchCovered()
     }
     readonly property var preferences: Local.Preferences
     readonly property bool ownCorners: preferences.corners === "rounded"
@@ -142,7 +184,12 @@ Item {
     readonly property int activeId: monitor && monitor.activeWorkspace ? monitor.activeWorkspace.id : 1
     // A workspace click on the exposed bar keeps the overview open.
     onActiveIdChanged: {
-        if (!opened) return
+        if (!opened) {
+            // Hyprland reports the switch once it is done. Repeat it if the
+            // previous window took the focus back.
+            if (covering && !motion.running && !focusRelease.running) Qt.callLater(switchCovered)
+            return
+        }
         zoomId = activeId
         strip.currentIndex = Math.max(0, spaces.indexOf(activeId))
         if (motion.running) locatePreview()
@@ -767,6 +814,8 @@ Item {
         // Read this before the overview takes focus from the window.
         openedFrom = Hyprland.activeToplevel ? Hyprland.activeToplevel.address : ""
         hoveredPreview = ""
+        hoveredSpace = -1
+        aimedByKey = false
         pageSwap.stop()
         pageShown = 1
         settingsOpen = false
@@ -827,7 +876,7 @@ Item {
         opened = false
         animateOverview()
     }
-    // Dispatch only after the layer unmaps so Hyprland's focus restoration
+    // Dispatch this only after the layer unmaps so Hyprland's focus restoration
     // cannot override the selected window. Reopening cancels pending focus.
     property string pendingFocus: ""
     // An app starting up takes frames from the closing zoom, so it starts
@@ -861,7 +910,11 @@ Item {
         }
     }
     function workspaceFocus(id) {
-        return 'hl.dsp.focus({ workspace = "' + Number(id) + '" })'
+        // Focusing the current workspace again can jump back to the previous
+        // one, if workspace_back_and_forth is on.
+        return 'function() local current = hl.get_active_workspace() ' +
+            'if not current or current.id ~= ' + Number(id) + ' then ' +
+            'hl.dispatch(hl.dsp.focus({ workspace = "' + Number(id) + '" })) end end'
     }
     function chooseSpace(id) {
         if (!(id > 0)) return
@@ -906,6 +959,7 @@ Item {
     }
     function key(event) {
         let k = Util.readingKey(event)
+        aimedByKey = true
         if (dragApp) {
             if (k === Qt.Key_Escape) cancelDrag()
             event.accepted = true
@@ -1690,6 +1744,16 @@ Item {
         }
     }
 
+    // Pictures arrive a moment after the hub opens. Show an app icon in place
+    // of one only when it is really missing, not for a blink before it.
+    component PictureWait: Timer {
+        required property bool ready
+        property bool late: false
+        interval: 2000
+        running: !ready && !late
+        onTriggered: late = true
+    }
+
     component CommandRowContent: Item {
         required property var row
         LabelText {
@@ -1749,7 +1813,27 @@ Item {
         return spaces.slice(first, end)
     }
     readonly property var captureWorkspaces: mounted
-        ? [activeId].concat(visibleWorkspaces.filter(id => id !== activeId)) : []
+        ? Array.from(new Set((sharpId > 0 ? [sharpId, activeId] : [activeId]).concat(visibleWorkspaces))) : []
+
+    // The workspace a click or Enter would zoom into. The one the hub opened
+    // from zooms with a capture of the whole screen. Any other is drawn from its
+    // windows, so take those at full size while it is pointed at or selected.
+    property int hoveredSpace: -1
+    // The keyboard was used last, so a resting pointer does not count.
+    property bool aimedByKey: false
+    readonly property int targetId: {
+        if (!mounted) return -1
+        if (!opened) return zoomId
+        const pointed = aimedByKey ? "" : hoveredPreview
+        if (hoveredSpace > 0 && !aimedByKey) return hoveredSpace
+        if (!pointed && inStrip) return spaces[strip.currentIndex] || -1
+        const address = pointed || (previewShown ? previewArea.selected : "")
+        const row = address ? allWindows.find(w => w.address === address) : null
+        return row ? row.ws : -1
+    }
+    readonly property int sharpId: targetId > 0 && targetId !== capturedId && duration(1) ? targetId : -1
+    readonly property real outputScale: monitor && monitor.scale > 0 ? monitor.scale : 1
+    onSharpIdChanged: Qt.callLater(syncStills)
 
     // Recapture stills on a clock. A live ScreencopyView would redraw the
     // whole overview at the monitor's refresh rate.
@@ -1801,8 +1885,10 @@ Item {
         return Math.ceil(width * scale) * Math.ceil(height * scale)
     }
     // Sharp enough for a large card, smaller when many windows share the space.
-    function pictureSize(size) {
-        const share = Math.min(3000000, maxPicturePixels / Math.max(1, Hyprland.toplevels.values.length))
+    function pictureSize(size, sharp) {
+        const share = Math.max(
+            Math.min(3000000, maxPicturePixels / Math.max(1, Hyprland.toplevels.values.length)),
+            sharp ? maxHeldPixels / Math.max(1, (clientsByWorkspace[sharpId] || []).length) : 0)
         const ratio = Math.min(1, Math.sqrt(share / Math.max(1, size.width * size.height)))
         return Qt.size(Math.max(1, Math.round(size.width * ratio)), Math.max(1, Math.round(size.height * ratio)))
     }
@@ -1846,9 +1932,9 @@ Item {
             const still = stills[client.address]
             return still && still.waiting && !still.open && !still.settling
         })
-        // Windows without any picture go first.
-        const missing = queue.filter(client => !stills[client.address].hasContent)
-        for (const client of missing.concat(queue.filter(client => !missing.includes(client)))) {
+        // The workspace about to zoom goes first, then windows without a picture.
+        const rank = client => stills[client.address].sharp ? 0 : stills[client.address].hasContent ? 2 : 1
+        for (const client of queue.sort((a, b) => rank(a) - rank(b))) {
             const pixels = capturePixels(client)
             while (spare.length && held + pixels > maxHeldPixels) release(spare.shift())
             if (held > 0 && held + pixels > maxHeldPixels) break
@@ -1857,7 +1943,11 @@ Item {
             held += pixels
         }
     }
-    onHoveredPreviewChanged: Qt.callLater(pumpStills)
+    onHoveredSpaceChanged: aimedByKey = false
+    onHoveredPreviewChanged: {
+        aimedByKey = false
+        Qt.callLater(pumpStills)
+    }
     onPreviewRefreshChanged: Qt.callLater(pumpStills)
     Timer {
         interval: root.previewRefresh === "all" ? 100 : 200
@@ -1889,6 +1979,10 @@ Item {
                     })
             }
         }
+        for (const client of Hyprland.toplevels.values) {
+            const still = next[client.address]
+            if (still) still.sharp = sharpId > 0 && !!client.workspace && client.workspace.id === sharpId
+        }
         // Scrolling can bring back a window that is still waiting.
         Qt.callLater(pumpStills)
         const keys = Object.keys(previous)
@@ -1913,9 +2007,20 @@ Item {
             property double taken: 0
             property int retries: 0
             property bool settling: false
+            // Keep the picture at the window's full size, for the zoom.
+            property bool sharp: false
+            onSharpChanged: fitPicture()
             property size captured: Qt.size(320, 200)
             width: captured.width
             height: captured.height
+            // Resize the picture. Without a capture to draw from, take a new one.
+            function fitPicture() {
+                if (!hasContent && !view.hasContent) return
+                const size = root.pictureSize(captured, sharp)
+                if (size.width === picture.textureSize.width && size.height === picture.textureSize.height) return
+                if (view.hasContent) picture.textureSize = size
+                else waiting = true
+            }
             function refresh() {
                 if (waiting) return
                 if (open && view.hasContent) {
@@ -1961,7 +2066,7 @@ Item {
                 paintCursor: false
                 onSourceSizeChanged: if (sourceSize.width > 0 && sourceSize.height > 0) {
                     still.captured = Qt.size(sourceSize.width, sourceSize.height)
-                    picture.textureSize = root.pictureSize(sourceSize)
+                    picture.textureSize = root.pictureSize(sourceSize, still.sharp)
                 }
                 onHasContentChanged: if (hasContent) picture.scheduleUpdate()
             }
@@ -1992,7 +2097,8 @@ Item {
         mask: Region { item: backgroundArea }
         // Hyprland blurs what is behind this region. Wait until the background is
         // half drawn, or sharp windows would turn blurry before it shows.
-        BackgroundEffect.blurRegion: root.barBackground === "glassy" && (zoom.visible || root.reveal >= 0.5)
+        // Nor before the first frame is drawn.
+        BackgroundEffect.blurRegion: root.barBackground === "glassy" && contentRevealed && (zoom.visible || root.reveal >= 0.5)
             ? blurredArea : null
         Region { id: blurredArea; item: backgroundArea }
         Item { id: capturePool; visible: false }
@@ -2164,6 +2270,10 @@ Item {
                             anchors.fill: parent
                             hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
+                            onContainsMouseChanged: {
+                                if (containsMouse) root.hoveredSpace = space.modelData
+                                else if (root.hoveredSpace === space.modelData) root.hoveredSpace = -1
+                            }
                             onClicked: root.chooseSpace(space.modelData)
                         }
                         Item {
@@ -2197,11 +2307,15 @@ Item {
 
                                     readonly property var still: root.stills[modelData.address] || null
                                     readonly property bool ready: !!still && still.hasContent
+                                    PictureWait { id: paneWait; ready: pane.ready }
                                     ShaderEffectSource {
                                         anchors.fill: parent
                                         // Also draws the still's first picture, so attach it early.
                                         sourceItem: pane.still
-                                        textureSize: Qt.size(Math.max(1, Math.round(width * 2)), Math.max(1, Math.round(height * 2)))
+                                        // The zoom enlarges the tile to the whole screen.
+                                        readonly property real sharpness: !root.opened && space.modelData === root.sharpId
+                                            ? Math.max(2, root.outputScale / Math.max(0.01, mini.ratio)) : 2
+                                        textureSize: Qt.size(Math.max(1, Math.round(width * sharpness)), Math.max(1, Math.round(height * sharpness)))
                                         smooth: true
                                     }
                                     Rectangle {
@@ -2213,6 +2327,7 @@ Item {
                                         border.color: root.accent
                                     }
                                     Rectangle {
+                                        visible: pane.ready || paneWait.late
                                         opacity: space.modelData === root.zoomId && pane.ready
                                                  ? Math.max(0, (root.reveal - 0.92) / 0.08) : 1
                                         width: Math.min(pane.ready ? 20 : 32, pane.width * 0.7, pane.height * 0.7)
@@ -2667,6 +2782,7 @@ Item {
                         readonly property var spot: previewArea.spots[address] || null
                         readonly property var still: root.stills[address] || null
                         readonly property bool ready: !!still && still.hasContent
+                        PictureWait { id: cardWait; ready: card.ready }
                         row: modelData
                         // Keep the last place while the window leaves.
                         property var lastSpot: null
@@ -2742,7 +2858,7 @@ Item {
                                 border.color: Util.alpha(root.ink, 0.18)
                             }
                             AppIcon {
-                                visible: !card.ready
+                                visible: !card.ready && cardWait.late
                                 anchors.centerIn: parent
                                 width: Math.min(Style.space(52), parent.width * 0.7, parent.height * 0.7)
                                 height: width
@@ -3097,7 +3213,7 @@ Item {
             id: zoom
             readonly property real t: root.reveal
             readonly property bool useDesktop: root.zoomId === root.capturedId && desktop.hasContent
-            visible: motion.running && !!root.zoomPreview &&
+            visible: (motion.running || root.covering) && !!root.zoomPreview &&
                      (useDesktop || root.zoomId !== root.capturedId || !root.captureScreen)
             opacity: Math.min(1, (1 - t) / 0.045)
             x: root.slotRect.x * t
@@ -3116,15 +3232,16 @@ Item {
                 visible: !zoom.useDesktop
                 asynchronous: true
                 fillMode: Image.PreserveAspectCrop
-                sourceSize: Qt.size(panel.width, panel.height)
-                source: root.mounted && root.zoomId !== root.capturedId
+                sourceSize: Qt.size(Math.round(panel.width * root.outputScale), Math.round(panel.height * root.outputScale))
+                // Load it before the zoom needs it, and never without a zoom.
+                source: root.mounted && root.duration(1) && (root.sharpId > 0 || root.zoomId !== root.capturedId)
                         ? Util.fileUrl((Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state") + "/omarchy/current/background") : ""
             }
             ShaderEffectSource {
                 anchors.fill: parent
                 anchors.topMargin: -zoom.croppedTop
                 sourceItem: zoom.visible && !zoom.useDesktop ? root.zoomPreview : null
-                textureSize: Qt.size(panel.width, panel.height)
+                textureSize: Qt.size(Math.round(panel.width * root.outputScale), Math.round(panel.height * root.outputScale))
                 smooth: true
             }
             ScreencopyView {
