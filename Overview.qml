@@ -1770,18 +1770,95 @@ Item {
     function clientsToShow(ids) {
         const shown = []
         for (const id of ids) shown.push(...(clientsByWorkspace[id] || []))
-        if (previewShown) shown.push(...Hyprland.toplevels.values.filter(client =>
-            client.wayland && client.workspace && !shown.includes(client)))
+        if (previewShown) {
+            const recency = client => {
+                const known = geometry[client.address]
+                return known && known.recency >= 0 ? known.recency : Number.MAX_SAFE_INTEGER
+            }
+            shown.push(...Hyprland.toplevels.values.filter(client =>
+                client.wayland && client.workspace && !shown.includes(client))
+                .sort((a, b) => recency(a) - recency(b)))
+        }
         return shown
     }
+
+    // A capture has the window's full size, in two buffers of 4 bytes per
+    // pixel. Hold only a few, about 88 MB, and keep a small picture of every
+    // window instead. A single larger window is captured alone.
+    readonly property int maxHeldPixels: 11000000
+    readonly property int maxRefreshWindows: 8
+    // The pictures share about 48 MB, with 4 bytes of color and 4 of depth.
+    readonly property int maxPicturePixels: 6000000
+    // Address of the window refreshed last, where the next turn continues.
+    property string lastRefreshed: ""
+    function capturePixels(client) {
+        const known = geometry[client.address]
+        const output = client.monitor || monitor
+        const scale = output && output.scale > 0 ? output.scale : 1
+        // Until Hyprland describes a window, assume it fills the screen.
+        const width = known ? known.width : layoutScreen ? layoutScreen.width : 1920
+        const height = known ? known.height : layoutScreen ? layoutScreen.height : 1080
+        return Math.ceil(width * scale) * Math.ceil(height * scale)
+    }
+    // Sharp enough for a large card, smaller when many windows share the space.
+    function pictureSize(size) {
+        const share = Math.min(3000000, maxPicturePixels / Math.max(1, Hyprland.toplevels.values.length))
+        const ratio = Math.min(1, Math.sqrt(share / Math.max(1, size.width * size.height)))
+        return Qt.size(Math.max(1, Math.round(size.width * ratio)), Math.max(1, Math.round(size.height * ratio)))
+    }
+    // Windows whose picture keeps moving.
+    function clientsToRefresh() {
+        if (!opened || previewRefresh === "none") return []
+        return clientsToShow(visibleWorkspaces).filter(client => stills[client.address] &&
+            (previewRefresh === "all" || client.address === hoveredPreview))
+    }
     function refreshStills() {
-        for (const client of clientsToShow(visibleWorkspaces)) {
-            if (previewRefresh === "hovered" && client.address !== hoveredPreview) continue
+        // A still without content is on its own first-frame retry timer.
+        const due = clientsToRefresh().filter(client => stills[client.address].hasContent)
+        const start = due.findIndex(client => client.address === lastRefreshed) + 1
+        let copied = 0
+        for (let i = 0; i < Math.min(due.length, maxRefreshWindows); i++) {
+            const client = due[(start + i) % due.length]
+            copied += capturePixels(client)
+            // One window always goes, however large it is.
+            if (i > 0 && copied > maxHeldPixels) break
+            stills[client.address].refresh()
+            lastRefreshed = client.address
+        }
+        pumpStills()
+    }
+    // Start the captures that are waiting, as far as the limit allows. Windows
+    // that keep moving hold on to their buffers until another needs the room.
+    function pumpStills() {
+        if (!mounted) return
+        const moving = clientsToRefresh().map(client => client.address)
+        const open = Object.keys(stills).filter(address => stills[address].open)
+        const idle = open.filter(address => !stills[address].waiting)
+            .sort((a, b) => stills[a].taken - stills[b].taken)
+        let held = open.reduce((sum, address) => sum + stills[address].pixels, 0)
+        const release = address => {
+            held -= stills[address].pixels
+            stills[address].open = false
+        }
+        for (const address of idle.filter(address => !moving.includes(address))) release(address)
+        const spare = idle.filter(address => moving.includes(address))
+        const queue = clientsToShow(captureWorkspaces).filter(client => {
             const still = stills[client.address]
-            // A still without content is on its own first-frame retry timer.
-            if (still && still.hasContent) still.captureFrame()
+            return still && still.waiting && !still.open && !still.settling
+        })
+        // Windows without any picture go first.
+        const missing = queue.filter(client => !stills[client.address].hasContent)
+        for (const client of missing.concat(queue.filter(client => !missing.includes(client)))) {
+            const pixels = capturePixels(client)
+            while (spare.length && held + pixels > maxHeldPixels) release(spare.shift())
+            if (held > 0 && held + pixels > maxHeldPixels) break
+            stills[client.address].pixels = pixels
+            stills[client.address].open = true
+            held += pixels
         }
     }
+    onHoveredPreviewChanged: Qt.callLater(pumpStills)
+    onPreviewRefreshChanged: Qt.callLater(pumpStills)
     Timer {
         interval: root.previewRefresh === "all" ? 100 : 200
         repeat: true
@@ -1812,6 +1889,8 @@ Item {
                     })
             }
         }
+        // Scrolling can bring back a window that is still waiting.
+        Qt.callLater(pumpStills)
         const keys = Object.keys(previous)
         if (keys.length === Object.keys(next).length && keys.every(key => previous[key] === next[key])) return
         stills = next
@@ -1821,32 +1900,79 @@ Item {
     }
     Component {
         id: stillComponent
-        ScreencopyView {
+        // Copies one full-size capture into a small picture that outlives it.
+        Item {
             id: still
             required property var client
+            // The picture is there to show.
+            property bool hasContent: false
+            // Wants a new frame, and holds the buffers for one.
+            property bool waiting: true
+            property bool open: false
+            property int pixels: 0
+            property double taken: 0
             property int retries: 0
-            property bool paused: false
             property bool settling: false
+            property size captured: Qt.size(320, 200)
+            width: captured.width
+            height: captured.height
+            function refresh() {
+                if (waiting) return
+                if (open && view.hasContent) {
+                    view.captureFrame()
+                    taken = Date.now()
+                } else waiting = true
+            }
+            function finish(done) {
+                if (!waiting || !open) return
+                if (done) {
+                    hasContent = true
+                    taken = Date.now()
+                } else {
+                    open = false
+                    retries++
+                }
+                if (done || hasContent || retries > 3) waiting = false
+                Qt.callLater(root.pumpStills)
+            }
             // New windows need a chance to paint before taking their one shot.
             Timer {
                 interval: 250
                 running: still.settling
-                onTriggered: still.settling = false
+                onTriggered: {
+                    still.settling = false
+                    root.pumpStills()
+                }
             }
-            width: sourceSize.width || 320
-            height: sourceSize.height || 200
-            captureSource: root.mounted && !settling && !paused && (root.reveal > 0 || !root.captureScreen) ? client : null
-            live: false
-            paintCursor: false
             // A freshly mapped surface may not have a buffer yet.
             Timer {
-                interval: 180 + still.retries * 120
-                running: !!still.captureSource && !still.hasContent && still.retries < 3
-                onTriggered: {
-                    still.retries++
-                    still.paused = true
-                    Qt.callLater(function() { still.paused = false })
+                interval: 250 + still.retries * 120
+                running: !!view.captureSource && still.waiting
+                onTriggered: still.finish(false)
+            }
+            ScreencopyView {
+                id: view
+                // Drawn only through the picture.
+                visible: false
+                width: still.width
+                height: still.height
+                captureSource: still.open && root.mounted && (root.reveal > 0 || !root.captureScreen) ? still.client : null
+                live: false
+                paintCursor: false
+                onSourceSizeChanged: if (sourceSize.width > 0 && sourceSize.height > 0) {
+                    still.captured = Qt.size(sourceSize.width, sourceSize.height)
+                    picture.textureSize = root.pictureSize(sourceSize)
                 }
+                onHasContentChanged: if (hasContent) picture.scheduleUpdate()
+            }
+            ShaderEffectSource {
+                id: picture
+                anchors.fill: parent
+                sourceItem: view
+                // Without content it keeps the last frame.
+                live: view.hasContent
+                smooth: true
+                onScheduledUpdateCompleted: if (view.hasContent) still.finish(true)
             }
         }
     }
@@ -2073,7 +2199,8 @@ Item {
                                     readonly property bool ready: !!still && still.hasContent
                                     ShaderEffectSource {
                                         anchors.fill: parent
-                                        sourceItem: pane.ready ? pane.still : null
+                                        // Also draws the still's first picture, so attach it early.
+                                        sourceItem: pane.still
                                         textureSize: Qt.size(Math.max(1, Math.round(width * 2)), Math.max(1, Math.round(height * 2)))
                                         smooth: true
                                     }
@@ -2600,7 +2727,7 @@ Item {
                             color: Util.alpha(root.ink, 0.09)
                             ShaderEffectSource {
                                 anchors.fill: parent
-                                sourceItem: card.ready ? card.still : null
+                                sourceItem: card.still
                                 // Sized for the final place, so gliding there reuses one texture.
                                 readonly property real finalRatio: !card.place ? 0 : Math.min(1,
                                     card.place.width / picture.size.width, card.place.height / picture.size.height)
