@@ -5,9 +5,12 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 omarchy plugin validate .
 
 qmlformat=${QMLFORMAT:-/usr/lib/qt6/bin/qmlformat}
-for file in *.qml; do
+shopt -s globstar
+for file in **/*.qml; do
     "$qmlformat" "$file" >/dev/null
 done
+
+QT_QPA_PLATFORM=offscreen "${QMLTESTRUNNER:-/usr/lib/qt6/bin/qmltestrunner}" -input tests
 
 luac -p super-key.lua
 

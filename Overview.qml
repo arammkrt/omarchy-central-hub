@@ -9,6 +9,7 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 import "." as Local
+import "layout" as Layout
 
 Item {
     id: root
@@ -298,104 +299,6 @@ Item {
         else navigate(index === 2 ? "root" : "", false)
     }
     readonly property bool fixedSizes: preferences.previewSizes !== "dynamic"
-    // Rows like a photo wall: windows in a row share one height, and either
-    // every row is equally wide or, when that would leave the windows much
-    // smaller, every row is equally tall and centered. The order never changes.
-    function spreadWindows(rows, width, height, gap, caption) {
-        const screen = layoutScreen || panel
-        const count = rows.length
-        // Very narrow windows get a wider slot, so their titles stay readable.
-        const shapes = rows.map(row => {
-            const size = geometry[row.address] || screen
-            return Math.max(0.6, Math.min(3.5, size.width / Math.max(1, size.height)))
-        })
-        const sums = [0]
-        for (const shape of shapes) sums.push(sums[sums.length - 1] + shape)
-        let best = null
-        for (let lines = 1; lines <= count; lines++) {
-            const ideal = sums[count] / lines
-            // cuts[i] is the most even way to split the first i windows into
-            // the rows so far.
-            let cuts = [{cost: 0}]
-            for (let line = 1; line <= lines; line++) {
-                const next = []
-                for (let end = line; end <= count; end++) {
-                    for (let start = line - 1; start < end; start++) {
-                        if (!cuts[start]) continue
-                        const cost = cuts[start].cost + Math.pow(sums[end] - sums[start] - ideal, 2)
-                        // On a tie, the fuller row goes on top.
-                        if (!next[end] || cost < next[end].cost + 0.0001) next[end] = {cost: cost, start: start, before: cuts[start]}
-                    }
-                }
-                cuts = next
-            }
-            const split = []
-            for (let cut = cuts[count], end = count; cut && cut.before; end = cut.start, cut = cut.before)
-                split.unshift({start: cut.start, gaps: (end - cut.start - 1) * gap, end: end,
-                               shape: sums[end] - sums[cut.start]})
-            const room = height - lines * caption - (lines - 1) * gap
-            const block = Math.min(width, (room + split.reduce((sum, row) => sum + row.gaps / row.shape, 0)) /
-                split.reduce((sum, row) => sum + 1 / row.shape, 0))
-            const level = Math.min(room / lines, ...split.map(row => (width - row.gaps) / row.shape))
-            for (const heights of [split.map(row => (block - row.gaps) / row.shape), split.map(() => level)]) {
-                const low = Math.min(...heights)
-                if (!(low > 0)) continue
-                // Typical preview size, less for uneven heights or ragged edges.
-                // A short last row reads as natural, a short one above it as a hole.
-                const widths = split.map((row, index) => row.shape * heights[index] + row.gaps)
-                let size = 0
-                split.forEach((row, index) => {
-                    for (let item = row.start; item < row.end; item++)
-                        size += Math.log(heights[index] * Math.sqrt(shapes[item])) / count
-                })
-                const widest = Math.max(...widths)
-                const edges = Math.min(widest, ...widths.slice(0, -1)) / widest * (1 + widths[lines - 1] / widest) / 2
-                const score = Math.exp(size) * Math.sqrt(low / Math.max(...heights)) * edges
-                if (!best || score > best.score) best = {score: score, split: split, heights: heights, widths: widths}
-            }
-        }
-        const placed = {}
-        if (!best) return placed
-        const lines = best.split.length
-        let top = (height - best.heights.reduce((sum, value) => sum + value, 0) - lines * caption - (lines - 1) * gap) / 2
-        best.split.forEach((row, index) => {
-            const tall = best.heights[index]
-            let left = (width - best.widths[index]) / 2
-            for (let item = row.start; item < row.end; item++) {
-                const wide = shapes[item] * tall
-                placed[rows[item].address] = {x: left, y: top, width: wide, height: tall, row: index}
-                left += wide + gap
-            }
-            top += tall + caption + gap
-        })
-        return placed
-    }
-    // Equal slots in rows and columns, using the column count that shows a
-    // full-screen window largest. Only the number of windows changes the slots.
-    function layoutSlots(rows, width, height, gap, caption) {
-        const screen = layoutScreen || panel
-        const aspect = screen.width / Math.max(1, screen.height)
-        let best = null
-        for (let columns = 1; columns <= rows.length; columns++) {
-            const lines = Math.ceil(rows.length / columns)
-            const slotWidth = (width - (columns - 1) * gap) / columns
-            const slotHeight = Math.min(slotWidth / aspect, (height - (lines - 1) * gap) / lines - caption)
-            const shown = Math.min(slotWidth, slotHeight * aspect)
-            if (shown > 0 && (!best || shown > best.shown))
-                best = {shown: shown, columns: columns, lines: lines, width: slotWidth, height: slotHeight}
-        }
-        const placed = {}
-        if (!best) return placed
-        const top = (height - best.lines * (best.height + caption) - (best.lines - 1) * gap) / 2
-        rows.forEach((row, index) => {
-            const line = Math.floor(index / best.columns)
-            placed[row.address] = {
-                x: index % best.columns * (best.width + gap), y: top + line * (best.height + caption + gap),
-                width: best.width, height: best.height, row: line
-            }
-        })
-        return placed
-    }
 
     // Reuse the installed menu's JSONC merge, translations and availability
     // checks. Its own overlay stays closed. Route execution goes through IPC.
@@ -2670,9 +2573,18 @@ Item {
                 // Room for the selection background around each window.
                 readonly property int pad: Style.space(8)
                 readonly property int captionHeight: Style.space(46)
-                readonly property var spots: root.previewShown
-                    ? (root.fixedSizes ? root.layoutSlots : root.spreadWindows)(root.previewWindows, width - 2 * pad, height - 2 * pad,
-                                         2 * pad + Style.space(8), captionHeight) : ({})
+                Layout.PreviewLayout {
+                    id: previewLayout
+                    rows: root.previewShown ? root.previewWindows : []
+                    geometry: root.geometry
+                    fixed: root.fixedSizes
+                    screenAspect: body.aspect
+                    width: previewArea.width - 2 * previewArea.pad
+                    height: previewArea.height - 2 * previewArea.pad
+                    gap: 2 * previewArea.pad + Style.space(8)
+                    caption: previewArea.captionHeight
+                }
+                readonly property alias spots: previewLayout.spots
                 // Follow the window, not its position, as others open and close.
                 property string selected: ""
                 readonly property int count: root.previewWindows.length
