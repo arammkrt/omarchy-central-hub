@@ -30,6 +30,8 @@
   "sizesDynamicHelp": "Each preview follows its window's own size and shape.",
   "closeButtons": "Close buttons",
   "closeButtonsHelp": "Show an X on a window when you point at it.",
+  "hideQconsole": "Hide Qconsole",
+  "hideQconsoleHelp": "Hide Quake console windows from Preview.",
   "animations": "Animations",
   "animationsHelp": "Zoom, fade and slide when things open, close or move.",
   "corners": "Corners",

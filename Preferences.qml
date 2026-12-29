@@ -38,4 +38,5 @@ Core.Settings {
     property bool openWithSuper: true
     // Show the hub's top bar button in place of Omarchy's.
     property bool replaceMenuButton: true
+    property bool hideQconsole: false
 }

@@ -228,13 +228,16 @@ Item {
         }
         return apps
     }
-    // Every open window, including those on special workspaces such as the scratchpad.
+    function hidesWorkspace(workspace) {
+        return preferences.hideQconsole && workspace?.name === "special:qconsole"
+    }
+    // Windows shown in the hub, including those on special workspaces such as the scratchpad.
     readonly property var allWindows: {
         const rows = []
         if (!mounted) return rows
         for (const client of Hyprland.toplevels.values) {
             const win = client.wayland
-            if (!win || !client.workspace) continue
+            if (!win || !client.workspace || hidesWorkspace(client.workspace)) continue
             const entry = appByClient[client.address]
             rows.push({key: "window:" + client.address, kind: "window", win: win, address: client.address, desktopId: entry ? entry.id : "",
                        ws: client.workspace.id, wsName: client.workspace.name, name: win.title || win.appId,
@@ -1240,7 +1243,7 @@ Item {
         id: form
         property bool showBackground: true
         readonly property Item firstPicker: startRow.picker
-        readonly property var controls: [superRow, barButtonRow, startRow.picker, sizesRow.picker, closeRow, animationsRow, cornersRow.picker, layoutPicker, previewRow.picker, viewRow.picker]
+        readonly property var controls: [superRow, barButtonRow, startRow.picker, sizesRow.picker, closeRow, qconsoleRow, animationsRow, cornersRow.picker, layoutPicker, previewRow.picker, viewRow.picker]
             .concat(showBackground ? [opaqueRow, glassyRow, clearRow] : [])
         signal controlFocused(Item control)
         columns: showBackground && width >= Style.space(920) ? 2 : 1
@@ -1357,6 +1360,23 @@ Item {
                     onFocused: form.controlFocused(closeRow)
                 }
                 Rectangle {
+                    y: qconsoleRow.y
+                    x: Style.space(16)
+                    width: parent.width - 2 * x
+                    height: 1
+                    color: Util.alpha(root.ink, 0.10)
+                }
+                ToggleRow {
+                    id: qconsoleRow
+                    y: closeRow.y + closeRow.height
+                    width: parent.width
+                    title: strings.t("hideQconsole")
+                    help: strings.t("hideQconsoleHelp")
+                    checked: preferences.hideQconsole
+                    onToggled: preferences.hideQconsole = !preferences.hideQconsole
+                    onFocused: form.controlFocused(qconsoleRow)
+                }
+                Rectangle {
                     y: animationsRow.y
                     x: Style.space(16)
                     width: parent.width - 2 * x
@@ -1365,7 +1385,7 @@ Item {
                 }
                 ToggleRow {
                     id: animationsRow
-                    y: closeRow.y + closeRow.height
+                    y: qconsoleRow.y + qconsoleRow.height
                     width: parent.width
                     title: strings.t("animations")
                     help: strings.t("animationsHelp")
@@ -1763,7 +1783,7 @@ Item {
                 return known && known.recency >= 0 ? known.recency : Number.MAX_SAFE_INTEGER
             }
             shown.push(...Hyprland.toplevels.values.filter(client =>
-                client.wayland && client.workspace && !shown.includes(client))
+                client.wayland && client.workspace && !hidesWorkspace(client.workspace) && !shown.includes(client))
                 .sort((a, b) => recency(a) - recency(b)))
         }
         return shown
@@ -1864,14 +1884,19 @@ Item {
     onCaptureWorkspacesChanged: Qt.callLater(syncStills)
     onClientsByWorkspaceChanged: Qt.callLater(syncStills)
     onAllWindowsChanged: if (previewShown) Qt.callLater(syncStills)
-    onPreviewShownChanged: if (previewShown) Qt.callLater(syncStills)
+    onPreviewShownChanged: {
+        if (!previewShown) return
+        if (previewArea.currentIndex < 0) previewArea.selectRecent()
+        Qt.callLater(syncStills)
+    }
     function syncStills() {
         const previous = stills
         const next = {}
         if (mounted) {
             for (const client of Hyprland.toplevels.values) {
                 const old = previous[client.address]
-                if (client.wayland && old && old.client === client.wayland) next[client.address] = old
+                if (client.wayland && old && old.client === client.wayland && !hidesWorkspace(client.workspace))
+                    next[client.address] = old
             }
             for (const client of entranceStarted ? clientsToShow(captureWorkspaces) : []) {
                 if (!next[client.address])

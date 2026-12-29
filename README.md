@@ -79,6 +79,7 @@ The first launch lets you pick what you prefer. Everything can be changed later 
 | **Open on** | The tab you see first |
 | **Preview sizes** | Even grid, or each window's own shape |
 | **Close buttons** | Show or hide the X on windows |
+| **Hide Qconsole** | Hide Quake console windows from Preview. Off by default. |
 | **Animations** | On or off |
 | **Corners** | Match Omarchy, or always rounded |
 | **Workspaces** | Above, left, right or below |
