@@ -4,21 +4,43 @@ The plugin files sit at the top of the repository, where `omarchy plugin add` an
 
 ## Check and install a change
 
+From the development checkout, sync the runtime files into an existing installation. Restart the shell to load the updated QML.
+
 ```sh
-./check.sh &&
-  rsync -a --delete --exclude=.git --exclude=media --exclude='preview.*' ./ ~/.config/omarchy/plugins/arammkrt.omarchy-central-hub/ &&
+plugin_dir="$HOME/.config/omarchy/plugins/arammkrt.omarchy-central-hub"
+./check.sh && test -d "$plugin_dir" &&
+  rsync -a --relative --delay-updates -- \
+    BarWidget.qml Overview.qml Preferences.qml manifest.json qmldir super-key.lua \
+    i18n/ layout/ "$plugin_dir/" &&
+  omarchy plugin validate "$plugin_dir" &&
   omarchy restart shell
 ```
 
-`check.sh` validates the plugin and parses its QML, Lua and JSON. It needs Omarchy, `qmlformat` from Qt 6, `luac` and Python 3. Set `QMLFORMAT` if `qmlformat` is somewhere else.
+`check.sh` validates the plugin, parses its QML, Lua and JSON, and runs the layout tests offscreen. It needs Omarchy, Qt 6 with QtTest, `luac` and Python 3. Set `QMLFORMAT` and `QMLTESTRUNNER` if the Qt tools are outside `/usr/lib/qt6/bin`.
+
+For changes that should preserve every preview position, run `./tests/compare-layout.sh` in a checkout with commit `3af8e0b` available. It compares both sizing modes against 1.0.4 on 508 deterministic inputs, including a 100-window case. Set `QML` to override the Qt 6 `qml` executable.
 
 Open the hub without the Super key with `omarchy-shell shell toggle arammkrt.omarchy-central-hub`.
 
 ## Settings file
 
-Settings are saved in `~/.local/state/omarchy/omarchy-central-hub.ini`, or under `$XDG_STATE_HOME` when that is set. To see the first-launch setup again, close the hub, set `setupDone=false` there and restart the shell.
+Settings are saved in `~/.local/state/omarchy/omarchy-central-hub.ini`, or under `$XDG_STATE_HOME` when that is set. This file lives outside the plugin checkout and keeps preferences across updates. To see the first-launch setup again, close the hub, set `setupDone=false` there and restart the shell.
 
 Add new properties to `Preferences.qml` last. When a key is missing from the file, Qt saves every property while it is still loading, and any property declared after the missing one loses its value.
+
+## Preview layout
+
+`layout/PreviewLayout.qml` places windows by address in opening order. Fixed mode uses the ordered addresses and screen aspect ratio. Dynamic mode uses the ordered addresses and each window's clamped aspect ratio. Both modes also use the available area, gap and caption height. Changes to titles, positions or focus history reuse the existing slots when those layout inputs stay the same.
+
+The dynamic solver builds a table of the best row breaks for each prefix of the window list. For a fixed prefix and row count, subtracting the target row shape before squaring adds the same offset to every candidate partition. This lets each row count reuse the previous count's table while retaining the same tie tolerance and row scoring. The solver stops when captions and gaps consume the available height. With `n` windows and `R` feasible row counts, the partition search now takes `O(n²R)`, down from `O(n⁴)` in 1.0.4.
+
+In an offscreen Qt 6.12.1 run with mixed aspect ratios and a 1400 × 800 preview area, the median of five samples gave these solver times. The measurement covers row solving and slot placement. Desktop capture, rendering and compositor work are outside the measurement.
+
+| Windows | 1.0.4 | Optimized |
+| ---: | ---: | ---: |
+| 32 | 19.6 ms | 0.64 ms |
+| 64 | 294 ms | 1.28 ms |
+| 100 | 1,767 ms | 2.44 ms |
 
 ## How it works
 
@@ -41,9 +63,10 @@ Add new properties to `Preferences.qml` last. When a key is missing from the fil
 Last tested with Omarchy 4.6.3, Quickshell 0.3.2 and Hyprland 0.57.2.
 
 1. Open the hub on each monitor, and scroll past the first five workspaces.
-2. Search for a window, an app and an Omarchy command, and run the command.
-3. Move a window to another workspace, and drop an app on one.
-4. Open it with Omarchy's reduced motion on.
+2. Open Preview in Dynamic and Fixed modes. Add or close a test window and check that the remaining previews stay visible.
+3. Search for a window, an app and an Omarchy command, and run the command.
+4. Move a window to another workspace, and drop an app on one.
+5. Open it with Omarchy's reduced motion on.
 
 ## Release
 
